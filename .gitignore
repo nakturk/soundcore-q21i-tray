@@ -1,0 +1,11 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
