@@ -46,6 +46,12 @@ Written in pure **Rust + Win32 API** (Winsock2 Bluetooth RFCOMM, GDI+, DWM) with
 
 ---
 
+## Download
+
+Download the latest standalone Windows executable (~285 KB, no installer or runtime required) from the **[Releases page](https://github.com/nakturk/soundcore-q21i-tray/releases/latest)**.
+
+---
+
 ## Building from Source
 
 ```powershell
