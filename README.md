@@ -1,54 +1,59 @@
-# soundcore Q21i NC Tray (Windows)
+# soundcore Q21i NC & Ajazz AK820 Pro Tray (Windows)
 
-An ultra-lightweight, native Windows system tray utility built specifically for **Anker soundcore Q21i NC** (`A3004`) headphones.
+An ultra-lightweight, native Windows system tray utility for **Anker soundcore Q21i NC** (`A3004`) headphones and **Ajazz AK820 Pro** (`0x0C45:0x8009`/`0x800A` USB-C and `0x0C45:0xFDFD` 2.4 GHz dongle) keyboards.
 
-Written in pure **Rust + Win32 API** (Winsock2 Bluetooth RFCOMM, GDI+, DWM) with zero Electron, WebView2, or heavy GUI framework overhead.
+Written in pure **Rust + Win32 API** (Winsock2 Bluetooth RFCOMM, SetupAPI/HID, GDI+, DWM) with zero Electron, WebView2, or heavy GUI framework overhead.
 
 | Metric | Measured Value |
 | --- | --- |
-| Standalone executable size (`release`) | **~285 KB** |
+| Standalone executable size (`release`) | **~349 KB** (`356,864` bytes) |
 | Idle memory (Private Bytes) | **~2.5 MB** |
 | Flyout open memory (Private Bytes) | **~5.8 MB** |
-| Idle CPU usage | **0.00%** (event-driven `WSAEventSelect` + `GetMessageW`) |
+| Idle CPU usage | **0.00%** (event-driven `WSAEventSelect` + on-demand HID worker + `GetMessageW`) |
 
 ---
 
 ## Features
 
 - **Dynamic System Tray Icon**
-  - DPI-aware live battery percentage readout directly on the tray icon.
-  - Color-coded bottom bar showing the active ambient sound mode:
-    - **Blue** — ANC (Active Noise Cancellation)
-    - **Green** — Transparency (Şeffaflık)
-    - **Gray** — Normal
-    - **Amber pause symbol** — RFCOMM paused for mobile Soundcore app
-    - **Red battery text** — Low battery (`≤ 20%`) / **Green battery text** — Charging
-  - Rich hover tooltip displaying device name, battery percentage, charging status, and active mode.
-- **Native Windows 11 Tabbed Flyout** *(Left-click tray icon)*
+  - Smart-priority DPI-aware live battery percentage readout directly on the tray icon:
+    - Displays **Q21i NC** battery + mode bar when connected (**Blue** = ANC, **Green** = Transparency, **Gray** = Normal, **Amber pause** = RFCOMM paused).
+    - Falls back to **AK820 Pro** battery + **Violet** keyboard bar (or a subtle violet status dot when battery telemetry isn't exposed over 2.4 GHz) when Q21i NC is disconnected.
+    - **Red battery text** — Low battery (`≤ 20%`) / **Green battery text** — Charging.
+  - Unified hover tooltip displaying both devices and the latest AK820 Pro clock sync timestamp.
+- **Native Windows 11 Dual-Device Flyout** *(Left-click tray icon)*
+  - Top **Device Switcher** (`Q21i NC` | `AK820 Pro`) with live connection status dots.
   - Automatically matches Windows **Dark / Light mode**, system accent color, Per-Monitor DPI scaling, and Windows 11 DWM rounded corners.
-  - **Kontrol (Control)**: Exact battery indicator (combines Windows `DEVPKEY_Bluetooth_Battery` PnP HFP percentage with RFCOMM charging state), ANC / Şeffaflık / Normal mode cards, 1-click quick EQ chips, and temporary RFCOMM Pause/Resume.
-  - **EQ**: All **22 official Soundcore EQ presets** + an interactive **8-band graphic equalizer** (`100 Hz` – `12.8 kHz`, `-6.0 dB` to `+6.0 dB`, drag or mouse-wheel `±0.5 dB` steps with A3004 DRC compensation) + local **Save / Delete / Reset** for custom EQ profiles.
-  - **Ayarlar (Settings)**: Live **Dual Connections (Multipoint)** toggle and paired host list (`Connect` / `Disconnect`), **Start with Windows** toggle, notification preferences, and firmware/MAC info.
+  - **Q21i NC — Kontrol / EQ / Ayarlar**: Exact battery readout, ANC/Transparency/Normal cards, all 22 official Soundcore EQ presets + interactive 8-band EQ with custom saved profiles, Multipoint manager, and RFCOMM pause/resume.
+  - **AK820 Pro — Aydınlatma & Saat**:
+    - **Windows Clock & Date Sync**: Automatic silent synchronization on startup, USB/dongle reconnect, Windows sleep/resume (`WM_POWERBROADCAST`), Windows time/timezone changes (`WM_TIMECHANGE`), and hourly background timer — plus manual 1-click **"Şimdi Eşitle"**.
+    - **RGB Control**: All 20 built-in lighting effects, 10 quick color swatches, Rainbow mode toggle, native Windows color picker (`Özel Renk...`), brightness (`0–5`), speed (`0–5`), and direction (`← ↓ ↑ →`).
+  - **AK820 Pro — Ayarlar**: Sleep timer (`Kapalı`, `1 dk`, `5 dk`, `30 dk`), debounce response level (`1–5`), hardware key locks (`Win`, `Alt+F4`, `Alt+Tab`), `Fn` toggle mode, auto clock sync toggle, and low-battery alerts (when reported by hardware).
 - **Classic Right-Click Context Menu** *(Right-click tray icon)*
-  - Quick ANC / Transparency / Normal switching, full EQ preset & saved custom profile submenu, temporary RFCOMM disconnect/resume, refresh, autostart toggle, and exit.
+  - **soundcore Q21i NC**: Quick ANC / Transparency / Normal switching, full EQ preset & saved custom profile submenu, temporary RFCOMM disconnect/resume, and refresh.
+  - **Ajazz AK820 Pro**: Quick **"Saati Windows ile Eşitle"**, **"Klavye Durumunu Yenile"**, and **"Klavye Aydınlatması"** submenu (quick modes + brightness `0–5`).
+  - General: Autostart toggle and exit.
 - **Real-Time Sync & Native Windows Notifications**
   - Instant push updates when switching ANC mode with the physical earcup button (with optional Windows toast notification).
-  - One-shot low-battery warning notifications at **20%** and **10%**.
-  - Automatic reconnection on Bluetooth reconnect and Windows sleep/resume (`WM_POWERBROADCAST` / `WM_DEVICECHANGE`), Explorer restart recovery (`TaskbarCreated`), and single-instance guard.
+  - Automatic silent Windows clock synchronization to the AK820 Pro on startup, USB/dongle reconnect (`WM_DEVICECHANGE`), sleep/resume (`WM_POWERBROADCAST`), Windows time/timezone changes (`WM_TIMECHANGE`), and hourly background timer.
+  - One-shot low-battery warning notifications at **20%** and **10%** (for Q21i NC, and for AK820 Pro when hardware reports battery percentage).
+  - Automatic Bluetooth reconnection on reconnect/sleep/resume, Explorer restart recovery (`TaskbarCreated`), and single-instance guard.
 
 ---
 
 ## Requirements
 
 - **OS**: Windows 10 or Windows 11 (x64)
-- **Headphones**: Anker **soundcore Q21i NC** (`A3004`) paired with Windows over Bluetooth
+- **Supported Devices** *(can be used independently or together)*:
+  - **Anker soundcore Q21i NC** (`A3004`) paired with Windows over Bluetooth
+  - **Ajazz AK820 Pro** connected via **USB-C** (`0x0C45:0x8009` / `0x800A`) or **2.4 GHz wireless dongle** (`0x0C45:0xFDFD`). *(Note: Bluetooth mode does not expose the vendor HID configuration interface.)*
 - **Build toolchain** *(only if building from source)*: Rust (edition 2024 / `rustc 1.85+`) with MSVC target (`x86_64-pc-windows-msvc`)
 
 ---
 
 ## Download
 
-Download the latest standalone Windows executable (~285 KB, no installer or runtime required) from the **[Releases page](https://github.com/nakturk/soundcore-q21i-tray/releases/latest)**.
+Download the latest standalone Windows executable (~349 KB, no installer or runtime required) from the **[Releases page](https://github.com/nakturk/soundcore-q21i-tray/releases/latest)**.
 
 ---
 
@@ -74,17 +79,25 @@ You can move `soundcore-q21i-tray.exe` to any folder (e.g. `C:\Tools\soundcore-q
 cargo test
 ```
 
+To run the optional live hardware clock-sync smoke test against a connected Ajazz AK820 Pro:
+
+```powershell
+cargo test test_live_ak820_clock_sync -- --ignored --nocapture
+```
+
 ---
 
 ## Usage
 
-1. Pair and connect your **soundcore Q21i NC** in Windows Bluetooth Settings.
-2. Launch `soundcore-q21i-tray.exe`. The app starts silently in the system tray (check the hidden tray overflow chevron `^` and drag it onto the taskbar to keep battery/ANC always visible).
-3. **Left-click** the tray icon to toggle the Windows 11 flyout:
-   - Use **Kontrol** to switch between **ANC**, **Şeffaflık**, and **Normal**, or pick a quick EQ preset.
-   - Use **EQ** to choose any of the 22 official Soundcore presets, drag or scroll over the 8 frequency sliders (`100 Hz` – `12.8 kHz`), and click **Profil Kaydet** to store custom profiles locally.
-   - Use **Ayarlar** to manage **Çift Cihaz (Multipoint)** connections, toggle **Windows ile otomatik başlat**, or configure notifications.
-4. **Right-click** the tray icon for quick menu access or to exit.
+1. Connect your **soundcore Q21i NC** over Bluetooth and/or your **Ajazz AK820 Pro** via USB-C or its 2.4 GHz dongle.
+2. Launch `soundcore-q21i-tray.exe`. The app starts silently in the system tray (check the hidden tray overflow chevron `^` and drag it onto the taskbar to keep battery/status always visible).
+3. **Left-click** the tray icon to toggle the Windows 11 flyout and use the top **Q21i NC | AK820 Pro** switcher:
+   - **Q21i NC → Kontrol**: Switch between **ANC**, **Şeffaflık**, and **Normal**, or pick a quick EQ preset.
+   - **Q21i NC → EQ**: Choose any of the 22 official Soundcore presets, drag or scroll over the 8 frequency sliders (`100 Hz` – `12.8 kHz`), and click **Profil Kaydet** to store custom profiles locally.
+   - **Q21i NC → Ayarlar**: Manage **Çift Cihaz (Multipoint)** connections, toggle **Windows ile otomatik başlat**, or configure notifications.
+   - **AK820 Pro → Aydınlatma**: Trigger **"Şimdi Eşitle"** to sync Windows time immediately, pick from 20 RGB lighting effects, choose quick swatches or **"Özel Renk..."**, toggle **Gökkuşağı Modu**, and adjust brightness/speed/direction.
+   - **AK820 Pro → Ayarlar & Saat**: Set idle sleep timer (`Kapalı`, `1 dk`, `5 dk`, `30 dk`), debounce response level (`1–5`), hardware key locks (`Win`, `Alt+F4`, `Alt+Tab`), `Fn` toggle mode, auto Windows clock sync, and low-battery notifications.
+4. **Right-click** the tray icon for quick controls for both devices or to exit.
 
 ### Using the Mobile Soundcore App Simultaneously
 
@@ -98,7 +111,7 @@ Soundcore headsets allow only one active RFCOMM management session at a time. If
 
 ## Configuration & Autostart
 
-- **Config & Custom EQ Profiles**: Stored as human-readable JSON at:
+- **Config, Custom EQ Profiles & Keyboard Settings**: Persisted as human-readable JSON (including AK820 Pro lighting, hardware settings, auto clock sync preference, and custom color swatches) at:
   ```text
   %APPDATA%\SoundcoreQ21iTray\config.json
   ```
@@ -110,11 +123,13 @@ Soundcore headsets allow only one active RFCOMM management session at a time. If
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.rs` | Win32 message loop, single-instance guard, lifecycle & notification coordinator |
+| `src/main.rs` | Win32 message loop, single-instance guard, lifecycle, clock sync timers & notification coordinator |
 | `src/protocol.rs` | Soundcore `A3004` / Q21i NC binary packet codec, 22 EQ presets, and DRC matrix |
 | `src/bluetooth.rs` | Event-driven Winsock2 `AF_BTH` RFCOMM worker thread & `cfgmgr32` PnP battery reader |
-| `src/tray.rs` | Dynamic GDI+ battery+ANC tray `HICON` renderer, right-click menu, and `NIF_INFO` toasts |
-| `src/flyout.rs` | DPI-aware native Windows 11 tabbed flyout UI rendered via transient double-buffered GDI+ |
+| `src/ak820_protocol.rs` | Ajazz AK820 Pro wired (`0xFF13`) and 2.4 GHz dongle (`0xFF60`) binary HID packet codec |
+| `src/ak820_hid.rs` | Native Win32 SetupAPI + `hid.dll` + overlapped HID worker thread & Windows clock sync |
+| `src/tray.rs` | Dynamic GDI+ smart-priority tray `HICON` renderer, dual-device context menu, and `NIF_INFO` toasts |
+| `src/flyout.rs` | DPI-aware native Windows 11 dual-device flyout UI rendered via transient double-buffered GDI+ |
 | `src/gdiplus.rs` | Minimal RAII wrapper around `gdiplus.dll` flat C API |
 | `src/theme.rs` | Windows Light/Dark theme & DWM accent color detector |
 | `src/input_dialog.rs` | Tiny native Win32 modal input dialog for naming custom EQ profiles |
@@ -122,4 +137,5 @@ Soundcore headsets allow only one active RFCOMM management session at a time. If
 
 ## Acknowledgements
 
-Protocol framing, A3004 equalizer presets, and DRC compensation coefficients are informed by the open-source [OpenSCQ30](https://github.com/Oppzippy/OpenSCQ30) project.
+- Soundcore `A3004` protocol framing, equalizer presets, and DRC compensation coefficients are informed by [OpenSCQ30](https://github.com/Oppzippy/OpenSCQ30).
+- Ajazz AK820 Pro wired (`0xFF13`) and 2.4 GHz dongle (`0xFF60`) HID protocol specifications are informed by [Twyx22/ak820-center](https://github.com/Twyx22/ak820-center) and [usharik/ak820-studio](https://github.com/usharik/ak820-studio).

@@ -12,11 +12,41 @@ use windows_sys::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
+use crate::ak820_protocol::{Ak820LightingConfig, Ak820Settings};
+
 /// Registry subkey used by Windows to launch user-scoped applications at sign-in.
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 /// Registry value name identifying this application in the Run subkey.
 const AUTOSTART_VALUE_NAME: &str = "SoundcoreQ21iTray";
+
+/// Persistent preferences and lighting/hardware state for the Ajazz AK820 Pro keyboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyboardConfig {
+    /// Automatically synchronize Windows date & time to the keyboard on startup, reconnect, wake, time change, and hourly.
+    pub auto_sync_clock: bool,
+    /// Show Windows low-battery notifications when keyboard battery falls to <=20% or <=10%.
+    pub notify_low_battery: bool,
+    /// Most recently applied RGB lighting configuration.
+    pub lighting: Ak820LightingConfig,
+    /// Most recently applied hardware settings (sleep timer, key locks, debounce, Fn toggle).
+    pub settings: Ak820Settings,
+    /// 16 custom `COLORREF` palette slots remembered for the native Win32 `ChooseColorW` dialog.
+    pub custom_colors: [u32; 16],
+}
+
+impl Default for KeyboardConfig {
+    fn default() -> Self {
+        Self {
+            auto_sync_clock: true,
+            notify_low_battery: true,
+            lighting: Ak820LightingConfig::default(),
+            settings: Ak820Settings::default(),
+            custom_colors: [0x00FF_FFFF; 16],
+        }
+    }
+}
 
 /// Named custom 8-band equalizer profile saved locally by the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +59,7 @@ pub struct CustomEqProfile {
 
 /// User-configurable preferences persisted to `%APPDATA%\SoundcoreQ21iTray\config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// Last discovered Bluetooth MAC address of the soundcore Q21i NC (for fast reconnect).
     pub last_mac_address: Option<u64>,
@@ -40,6 +71,8 @@ pub struct AppConfig {
     pub custom_eq_profiles: Vec<CustomEqProfile>,
     /// Currently selected custom profile name, if a saved custom profile was applied.
     pub active_custom_profile: Option<String>,
+    /// Ajazz AK820 Pro configuration and Windows clock synchronization preferences.
+    pub keyboard: KeyboardConfig,
 }
 
 impl Default for AppConfig {
@@ -50,6 +83,7 @@ impl Default for AppConfig {
             notify_anc_change: true,
             custom_eq_profiles: Vec::new(),
             active_custom_profile: None,
+            keyboard: KeyboardConfig::default(),
         }
     }
 }

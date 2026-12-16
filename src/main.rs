@@ -7,6 +7,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ak820_hid;
+mod ak820_protocol;
 mod bluetooth;
 mod config;
 mod flyout;
@@ -31,12 +33,17 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetMessageW, GetWindowLongPtrW, MSG, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSW,
+    GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSW,
 };
 
+use crate::ak820_hid::{
+    KeyboardBridge, KeyboardCommand, KeyboardConnectionStatus, KeyboardEvent, KeyboardState,
+    WM_APP_KB_EVENT,
+};
+use crate::ak820_protocol::Ak820LightingMode;
 use crate::bluetooth::{BluetoothBridge, BluetoothCommand, BluetoothEvent, ConnectionStatus, WM_APP_BT_EVENT};
 use crate::config::{AppConfig, is_autostart_enabled, set_autostart_enabled, to_wide_null};
 use crate::flyout::{FlyoutAction, FlyoutWindow};
@@ -44,9 +51,11 @@ use crate::gdiplus::GdiPlusGuard;
 use crate::protocol::{AmbientSoundMode, CUSTOM_EQ_PRESET_ID, DeviceState, find_official_preset};
 use crate::theme::ThemePalette;
 use crate::tray::{
-    CMD_ANC_ON, CMD_CUSTOM_EQ_BASE, CMD_EQ_PRESET_BASE, CMD_EXIT, CMD_NORMAL, CMD_OPEN_FLYOUT,
-    CMD_REFRESH, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_PAUSE_RFCOMM, CMD_TRANSPARENCY, TrayIcon,
-    WM_APP_TRAY,
+    CMD_ANC_ON, CMD_CUSTOM_EQ_BASE, CMD_EQ_PRESET_BASE, CMD_EXIT, CMD_KB_BRIGHT_BASE,
+    CMD_KB_LIGHT_BREATH, CMD_KB_LIGHT_FLOWING, CMD_KB_LIGHT_OFF, CMD_KB_LIGHT_ROLLING,
+    CMD_KB_LIGHT_SPECTRUM, CMD_KB_LIGHT_STATIC, CMD_KB_REFRESH, CMD_KB_SYNC_CLOCK, CMD_NORMAL,
+    CMD_OPEN_FLYOUT, CMD_REFRESH, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_PAUSE_RFCOMM, CMD_TRANSPARENCY,
+    TrayIcon, WM_APP_TRAY,
 };
 
 /// Hidden controller window class name (also used by single-instance activation).
@@ -61,30 +70,44 @@ const WM_APP_FLYOUT_ACTION: u32 = 0x8003;
 /// Custom message sent by a second launch to toggle/open the existing instance's flyout.
 const WM_APP_SHOW_FLYOUT: u32 = 0x8004;
 
+/// Controller timer ID: periodic hourly silent Windows clock sync to AK820 Pro.
+const TIMER_KB_CLOCK_SYNC: usize = 101;
+
+/// Controller timer ID: periodic 5-minute keyboard battery poll.
+const TIMER_KB_BATTERY_POLL: usize = 102;
+
+/// Controller timer ID: 800 ms debounce for rapid USB PnP `WM_DEVICECHANGE` bursts.
+const TIMER_KB_DEVCHANGE_DEBOUNCE: usize = 103;
+
 /// Central application state owned exclusively by the main Win32 UI thread.
 struct AppController {
     taskbar_created_msg: u32,
     status: ConnectionStatus,
     state: DeviceState,
+    kb_state: KeyboardState,
     config: AppConfig,
     autostart_enabled: bool,
     palette: ThemePalette,
     bt_bridge: BluetoothBridge,
+    kb_bridge: KeyboardBridge,
     tray_icon: TrayIcon,
     flyout: FlyoutWindow,
     pending_actions: Rc<RefCell<VecDeque<FlyoutAction>>>,
     notified_low_20: bool,
     notified_low_10: bool,
+    kb_notified_low_20: bool,
+    kb_notified_low_10: bool,
 }
 
 impl AppController {
     /// Synchronizes current state into both the dynamic tray icon and the flyout window.
     fn sync_ui(&mut self) {
         self.tray_icon
-            .update(self.status, &self.state, &self.palette);
+            .update(self.status, &self.state, &self.kb_state, &self.palette);
         self.flyout.sync_state(
             self.status,
             &self.state,
+            &self.kb_state,
             &self.config,
             self.autostart_enabled,
             self.palette,
@@ -143,6 +166,60 @@ impl AppController {
             let _ = self.config.save();
         }
         self.sync_ui();
+    }
+
+    /// Drains and processes all incoming state updates from the AK820 Pro HID worker thread.
+    fn process_kb_events(&mut self) {
+        let events = self.kb_bridge.drain_events();
+        if events.is_empty() {
+            return;
+        }
+
+        for event in events {
+            match event {
+                KeyboardEvent::StateUpdated(new_state) => {
+                    self.kb_state = new_state;
+                    if self.kb_state.status == KeyboardConnectionStatus::Disconnected {
+                        self.kb_notified_low_20 = false;
+                        self.kb_notified_low_10 = false;
+                    } else {
+                        self.check_kb_low_battery_notifications();
+                    }
+                }
+            }
+        }
+        self.sync_ui();
+    }
+
+    /// Emits a one-shot Windows notification when AK820 Pro battery falls to <=20% or <=10%.
+    fn check_kb_low_battery_notifications(&mut self) {
+        let Some(pct) = self.kb_state.battery_percent else {
+            return;
+        };
+        if pct > 25 {
+            self.kb_notified_low_20 = false;
+            self.kb_notified_low_10 = false;
+            return;
+        }
+        if !self.config.keyboard.notify_low_battery {
+            return;
+        }
+        if pct <= 10 && !self.kb_notified_low_10 {
+            self.kb_notified_low_10 = true;
+            self.kb_notified_low_20 = true;
+            self.tray_icon.show_notification(
+                "Kritik Pil — Ajazz AK820 Pro",
+                &format!("Klavye pili %{pct} seviyesine düştü. Şarj etmeniz önerilir."),
+                true,
+            );
+        } else if pct <= 20 && !self.kb_notified_low_20 {
+            self.kb_notified_low_20 = true;
+            self.tray_icon.show_notification(
+                "Düşük Pil — Ajazz AK820 Pro",
+                &format!("Klavye pili %{pct} kaldı."),
+                true,
+            );
+        }
     }
 
     /// Emits a one-shot Windows warning notification when battery falls to <=20% or <=10%.
@@ -258,8 +335,55 @@ impl AppController {
                     let _ = self.config.save();
                     self.sync_ui();
                 }
+                FlyoutAction::KbSyncClock => {
+                    self.kb_bridge.send(KeyboardCommand::SyncClockNow);
+                }
+                FlyoutAction::KbRefresh => {
+                    self.kb_bridge.send(KeyboardCommand::DetectAndSync {
+                        sync_clock: self.config.keyboard.auto_sync_clock,
+                    });
+                }
+                FlyoutAction::KbApplyLighting(cfg) => {
+                    self.config.keyboard.lighting = cfg;
+                    let _ = self.config.save();
+                    self.kb_bridge.send(KeyboardCommand::ApplyLighting(cfg));
+                    self.sync_ui();
+                }
+                FlyoutAction::KbApplySettings(settings) => {
+                    self.config.keyboard.settings = settings;
+                    let _ = self.config.save();
+                    self.kb_bridge.send(KeyboardCommand::ApplySettings(settings));
+                    self.sync_ui();
+                }
+                FlyoutAction::KbToggleAutoSyncClock => {
+                    self.config.keyboard.auto_sync_clock = !self.config.keyboard.auto_sync_clock;
+                    let _ = self.config.save();
+                    if self.config.keyboard.auto_sync_clock {
+                        self.kb_bridge.send(KeyboardCommand::SyncClockNow);
+                    }
+                    self.sync_ui();
+                }
+                FlyoutAction::KbToggleLowBatteryNotify => {
+                    self.config.keyboard.notify_low_battery =
+                        !self.config.keyboard.notify_low_battery;
+                    let _ = self.config.save();
+                    self.sync_ui();
+                }
+                FlyoutAction::KbUpdateCustomColors(colors) => {
+                    self.config.keyboard.custom_colors = colors;
+                    let _ = self.config.save();
+                }
             }
         }
+    }
+
+    /// Applies an AK820 Pro quick lighting mode from the tray context menu and persists it.
+    fn apply_kb_quick_mode(&mut self, mode: Ak820LightingMode) {
+        self.config.keyboard.lighting.mode = mode;
+        let _ = self.config.save();
+        self.kb_bridge
+            .send(KeyboardCommand::ApplyLighting(self.config.keyboard.lighting));
+        self.sync_ui();
     }
 
     /// Handles commands invoked from the right-click tray context menu.
@@ -277,6 +401,23 @@ impl AppController {
                 .send(BluetoothCommand::SetAmbientMode(AmbientSoundMode::Normal)),
             CMD_TOGGLE_PAUSE_RFCOMM => self.toggle_pause_rfcomm(),
             CMD_REFRESH => self.bt_bridge.send(BluetoothCommand::RefreshState),
+            CMD_KB_SYNC_CLOCK => self.kb_bridge.send(KeyboardCommand::SyncClockNow),
+            CMD_KB_REFRESH => self.kb_bridge.send(KeyboardCommand::DetectAndSync {
+                sync_clock: self.config.keyboard.auto_sync_clock,
+            }),
+            CMD_KB_LIGHT_OFF => self.apply_kb_quick_mode(Ak820LightingMode::Off),
+            CMD_KB_LIGHT_STATIC => self.apply_kb_quick_mode(Ak820LightingMode::Static),
+            CMD_KB_LIGHT_ROLLING => self.apply_kb_quick_mode(Ak820LightingMode::Rolling),
+            CMD_KB_LIGHT_BREATH => self.apply_kb_quick_mode(Ak820LightingMode::Breath),
+            CMD_KB_LIGHT_SPECTRUM => self.apply_kb_quick_mode(Ak820LightingMode::Spectrum),
+            CMD_KB_LIGHT_FLOWING => self.apply_kb_quick_mode(Ak820LightingMode::Flowing),
+            id if (CMD_KB_BRIGHT_BASE..=CMD_KB_BRIGHT_BASE + 5).contains(&id) => {
+                self.config.keyboard.lighting.brightness = (id - CMD_KB_BRIGHT_BASE) as u8;
+                let _ = self.config.save();
+                self.kb_bridge
+                    .send(KeyboardCommand::ApplyLighting(self.config.keyboard.lighting));
+                self.sync_ui();
+            }
             CMD_TOGGLE_AUTOSTART => self.toggle_autostart(),
             CMD_EXIT => unsafe {
                 PostQuitMessage(0);
@@ -415,10 +556,22 @@ fn main() {
     let autostart_enabled = is_autostart_enabled();
     let palette = ThemePalette::detect();
     let initial_state = DeviceState::default();
+    let initial_kb_state = KeyboardState::default();
     let initial_status = ConnectionStatus::Connecting;
 
     let bt_bridge = BluetoothBridge::start(hwnd, config.last_mac_address);
-    let tray_icon = TrayIcon::new(hwnd, initial_status, &initial_state, &palette);
+    let kb_bridge = KeyboardBridge::start(hwnd);
+    kb_bridge.send(KeyboardCommand::DetectAndSync {
+        sync_clock: config.keyboard.auto_sync_clock,
+    });
+
+    let tray_icon = TrayIcon::new(
+        hwnd,
+        initial_status,
+        &initial_state,
+        &initial_kb_state,
+        &palette,
+    );
 
     let pending_actions: Rc<RefCell<VecDeque<FlyoutAction>>> =
         Rc::new(RefCell::new(VecDeque::new()));
@@ -428,6 +581,7 @@ fn main() {
     let flyout = FlyoutWindow::new(
         initial_status,
         initial_state.clone(),
+        initial_kb_state.clone(),
         config.clone(),
         autostart_enabled,
         palette,
@@ -443,20 +597,27 @@ fn main() {
         taskbar_created_msg,
         status: initial_status,
         state: initial_state,
+        kb_state: initial_kb_state,
         config,
         autostart_enabled,
         palette,
         bt_bridge,
+        kb_bridge,
         tray_icon,
         flyout,
         pending_actions,
         notified_low_20: false,
         notified_low_10: false,
+        kb_notified_low_20: false,
+        kb_notified_low_10: false,
     });
 
     let controller_ptr: *mut AppController = &mut *controller;
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller_ptr as isize);
+        // Hourly silent clock sync + 5-minute battery poll for the Ajazz AK820 Pro.
+        SetTimer(hwnd, TIMER_KB_CLOCK_SYNC, 3_600_000, None);
+        SetTimer(hwnd, TIMER_KB_BATTERY_POLL, 300_000, None);
     }
 
     // Standard Win32 blocking message loop (0.00% CPU when idle).
@@ -468,8 +629,11 @@ fn main() {
         }
     }
 
-    // Clean shutdown: detach pointer before dropping controller & destroying window.
+    // Clean shutdown: kill periodic timers and detach pointer before dropping controller.
     unsafe {
+        KillTimer(hwnd, TIMER_KB_CLOCK_SYNC);
+        KillTimer(hwnd, TIMER_KB_BATTERY_POLL);
+        KillTimer(hwnd, TIMER_KB_DEVCHANGE_DEBOUNCE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
     drop(controller);
@@ -496,13 +660,18 @@ unsafe extern "system" fn controller_wnd_proc(
 
     // Handle Explorer restart so the tray icon automatically reappears.
     if app.taskbar_created_msg != 0 && msg == app.taskbar_created_msg {
-        app.tray_icon.add_to_shell(app.status, &app.state);
+        app.tray_icon
+            .add_to_shell(app.status, &app.state, &app.kb_state);
         return 0;
     }
 
     match msg {
         WM_APP_BT_EVENT => {
             app.process_bt_events();
+            0
+        }
+        WM_APP_KB_EVENT => {
+            app.process_kb_events();
             0
         }
         WM_APP_FLYOUT_ACTION => {
@@ -525,6 +694,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     app.tray_icon.show_context_menu(
                         app.status,
                         &app.state,
+                        &app.kb_state,
                         &app.config,
                         app.autostart_enabled,
                     );
@@ -542,16 +712,52 @@ unsafe extern "system" fn controller_wnd_proc(
             app.handle_theme_change();
             0
         }
+        WM_TIMECHANGE => {
+            if app.config.keyboard.auto_sync_clock {
+                app.kb_bridge.send(KeyboardCommand::SyncClockNow);
+            }
+            0
+        }
+        WM_TIMER => {
+            match wparam {
+                TIMER_KB_CLOCK_SYNC => {
+                    if app.config.keyboard.auto_sync_clock {
+                        app.kb_bridge.send(KeyboardCommand::SyncClockNow);
+                    }
+                }
+                TIMER_KB_BATTERY_POLL => {
+                    app.kb_bridge.send(KeyboardCommand::QueryBattery);
+                }
+                TIMER_KB_DEVCHANGE_DEBOUNCE => {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_KB_DEVCHANGE_DEBOUNCE);
+                    }
+                    app.kb_bridge.send(KeyboardCommand::DetectAndSync {
+                        sync_clock: app.config.keyboard.auto_sync_clock,
+                    });
+                }
+                _ => {}
+            }
+            0
+        }
         WM_POWERBROADCAST => {
-            if wparam as u32 == PBT_APMRESUMEAUTOMATIC && app.status != ConnectionStatus::Paused {
-                app.bt_bridge.send(BluetoothCommand::ReconnectNow);
+            if wparam as u32 == PBT_APMRESUMEAUTOMATIC {
+                if app.status != ConnectionStatus::Paused {
+                    app.bt_bridge.send(BluetoothCommand::ReconnectNow);
+                }
+                app.kb_bridge.send(KeyboardCommand::DetectAndSync {
+                    sync_clock: app.config.keyboard.auto_sync_clock,
+                });
             }
             1
         }
         WM_DEVICECHANGE => {
-            // Immediately nudge reconnect when a Bluetooth device arrives/reconnects.
+            // Immediately nudge Bluetooth reconnect when disconnected, and debounce USB/dongle PnP bursts.
             if app.status == ConnectionStatus::Disconnected {
                 app.bt_bridge.send(BluetoothCommand::ReconnectNow);
+            }
+            unsafe {
+                SetTimer(hwnd, TIMER_KB_DEVCHANGE_DEBOUNCE, 800, None);
             }
             1
         }

@@ -21,6 +21,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenuEx,
 };
 
+use crate::ak820_hid::{KeyboardConnectionStatus, KeyboardState};
+use crate::ak820_protocol::Ak820LightingMode;
 use crate::bluetooth::ConnectionStatus;
 use crate::config::{AppConfig, to_wide_null};
 use crate::gdiplus::{Canvas, TextAlign, TextVAlign};
@@ -33,7 +35,7 @@ pub const WM_APP_TRAY: u32 = 0x8002;
 /// Tray icon identifier.
 const TRAY_ICON_ID: u32 = 1;
 
-/// Context menu command IDs.
+/// Context menu command IDs for soundcore Q21i NC and general actions.
 pub const CMD_OPEN_FLYOUT: u32 = 1001;
 pub const CMD_ANC_ON: u32 = 1002;
 pub const CMD_TRANSPARENCY: u32 = 1003;
@@ -42,6 +44,19 @@ pub const CMD_TOGGLE_PAUSE_RFCOMM: u32 = 1005;
 pub const CMD_REFRESH: u32 = 1006;
 pub const CMD_TOGGLE_AUTOSTART: u32 = 1007;
 pub const CMD_EXIT: u32 = 1008;
+
+/// Context menu command IDs for Ajazz AK820 Pro quick controls.
+pub const CMD_KB_SYNC_CLOCK: u32 = 1101;
+pub const CMD_KB_REFRESH: u32 = 1102;
+pub const CMD_KB_LIGHT_OFF: u32 = 1110;
+pub const CMD_KB_LIGHT_STATIC: u32 = 1111;
+pub const CMD_KB_LIGHT_ROLLING: u32 = 1112;
+pub const CMD_KB_LIGHT_BREATH: u32 = 1113;
+pub const CMD_KB_LIGHT_SPECTRUM: u32 = 1114;
+pub const CMD_KB_LIGHT_FLOWING: u32 = 1115;
+
+/// Base command ID for AK820 Pro brightness quick menu (`CMD_KB_BRIGHT_BASE + 0..=5`).
+pub const CMD_KB_BRIGHT_BASE: u32 = 1120;
 
 /// Base command ID for the 22 official Soundcore EQ presets (`CMD_EQ_PRESET_BASE + preset.id`).
 pub const CMD_EQ_PRESET_BASE: u32 = 2000;
@@ -62,25 +77,31 @@ impl TrayIcon {
         hwnd: HWND,
         status: ConnectionStatus,
         state: &DeviceState,
+        kb_state: &KeyboardState,
         palette: &ThemePalette,
     ) -> Self {
-        let icon = render_dynamic_tray_icon(status, state, palette);
+        let icon = render_dynamic_tray_icon(status, state, kb_state, palette);
         let mut tray = Self {
             hwnd,
             current_icon: icon,
             added: false,
         };
-        tray.add_to_shell(status, state);
+        tray.add_to_shell(status, state, kb_state);
         tray
     }
 
     /// Registers or re-registers the icon with Explorer (also called on `TaskbarCreated`).
-    pub fn add_to_shell(&mut self, status: ConnectionStatus, state: &DeviceState) {
+    pub fn add_to_shell(
+        &mut self,
+        status: ConnectionStatus,
+        state: &DeviceState,
+        kb_state: &KeyboardState,
+    ) {
         let mut nid = self.base_nid();
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = self.current_icon;
-        write_wide_slice(&mut nid.szTip, &build_tooltip(status, state));
+        write_wide_slice(&mut nid.szTip, &build_tooltip(status, state, kb_state));
 
         // SAFETY: Valid `NOTIFYICONDATAW` structure initialized with `cbSize`.
         unsafe {
@@ -91,21 +112,22 @@ impl TrayIcon {
         self.added = true;
     }
 
-    /// Re-renders the dynamic battery + ANC tray icon and updates the tooltip text.
+    /// Re-renders the dynamic battery + status tray icon and updates the tooltip text.
     pub fn update(
         &mut self,
         status: ConnectionStatus,
         state: &DeviceState,
+        kb_state: &KeyboardState,
         palette: &ThemePalette,
     ) {
-        let new_icon = render_dynamic_tray_icon(status, state, palette);
+        let new_icon = render_dynamic_tray_icon(status, state, kb_state, palette);
         let old_icon = self.current_icon;
         self.current_icon = new_icon;
 
         let mut nid = self.base_nid();
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = self.current_icon;
-        write_wide_slice(&mut nid.szTip, &build_tooltip(status, state));
+        write_wide_slice(&mut nid.szTip, &build_tooltip(status, state, kb_state));
 
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -136,6 +158,7 @@ impl TrayIcon {
         &self,
         status: ConnectionStatus,
         state: &DeviceState,
+        kb_state: &KeyboardState,
         config: &AppConfig,
         autostart_enabled: bool,
     ) {
@@ -244,6 +267,68 @@ impl TrayIcon {
                 if connected { MF_STRING } else { MF_STRING | MF_GRAYED },
             );
 
+            // Ajazz AK820 Pro keyboard section.
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let kb_connected = matches!(kb_state.status, KeyboardConnectionStatus::Connected(_));
+            let kb_header = match kb_state.status {
+                KeyboardConnectionStatus::Connected(mode) => {
+                    if let Some(pct) = kb_state.battery_percent {
+                        format!("Ajazz AK820 Pro • {} • %{pct}", mode.display_name())
+                    } else {
+                        format!("Ajazz AK820 Pro • {}", mode.display_name())
+                    }
+                }
+                KeyboardConnectionStatus::Disconnected => "Ajazz AK820 Pro • Bağlı Değil".to_string(),
+            };
+            append_menu_item(menu, 0, &kb_header, MF_STRING | MF_GRAYED);
+            append_menu_item(
+                menu,
+                CMD_KB_SYNC_CLOCK,
+                "Saati Windows ile Eşitle",
+                if kb_connected { MF_STRING } else { MF_STRING | MF_GRAYED },
+            );
+            append_menu_item(menu, CMD_KB_REFRESH, "Klavye Durumunu Yenile", MF_STRING);
+
+            let kb_light_menu = CreatePopupMenu();
+            if !kb_light_menu.is_null() {
+                let quick_modes = [
+                    (CMD_KB_LIGHT_OFF, Ak820LightingMode::Off, "Kapalı"),
+                    (CMD_KB_LIGHT_STATIC, Ak820LightingMode::Static, "Sabit Renk"),
+                    (CMD_KB_LIGHT_ROLLING, Ak820LightingMode::Rolling, "Gökkuşağı Dalgası"),
+                    (CMD_KB_LIGHT_BREATH, Ak820LightingMode::Breath, "Nefes Alma"),
+                    (CMD_KB_LIGHT_SPECTRUM, Ak820LightingMode::Spectrum, "Spektrum"),
+                    (CMD_KB_LIGHT_FLOWING, Ak820LightingMode::Flowing, "Akış"),
+                ];
+                for (cmd_id, mode, label) in quick_modes {
+                    let mut flags = MF_STRING;
+                    if !kb_connected {
+                        flags |= MF_GRAYED;
+                    } else if config.keyboard.lighting.mode == mode {
+                        flags |= MF_CHECKED;
+                    }
+                    append_menu_item(kb_light_menu, cmd_id, label, flags);
+                }
+
+                AppendMenuW(kb_light_menu, MF_SEPARATOR, 0, std::ptr::null());
+                for level in 0..=5u8 {
+                    let mut flags = MF_STRING;
+                    if !kb_connected {
+                        flags |= MF_GRAYED;
+                    } else if config.keyboard.lighting.brightness == level {
+                        flags |= MF_CHECKED;
+                    }
+                    append_menu_item(
+                        kb_light_menu,
+                        CMD_KB_BRIGHT_BASE + level as u32,
+                        &format!("Parlaklık: {level}/5"),
+                        flags,
+                    );
+                }
+
+                let kb_light_label = to_wide_null("Klavye Aydınlatması");
+                AppendMenuW(menu, MF_POPUP, kb_light_menu as usize, kb_light_label.as_ptr());
+            }
+
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
 
             let auto_flags = if autostart_enabled {
@@ -304,21 +389,37 @@ unsafe fn append_menu_item(menu: windows_sys::Win32::UI::WindowsAndMessaging::HM
 }
 
 /// Builds the tray icon hover tooltip string (max 127 UTF-16 characters per Win32 spec).
-fn build_tooltip(status: ConnectionStatus, state: &DeviceState) -> String {
-    match status {
+fn build_tooltip(status: ConnectionStatus, state: &DeviceState, kb_state: &KeyboardState) -> String {
+    let q21i_line = match status {
         ConnectionStatus::Connected => {
-            let charge = if state.is_charging { " (Şarj Oluyor)" } else { "" };
+            let charge = if state.is_charging { " ⚡" } else { "" };
             format!(
-                "{}\nPil: %{}{}\nMod: {}",
-                state.device_name,
+                "Q21i: %{}{} • {}",
                 state.battery_percent(),
                 charge,
                 state.sound_modes.ambient_mode.display_name()
             )
         }
-        ConnectionStatus::Connecting => "soundcore Q21i NC\nBağlanıyor...".to_string(),
-        ConnectionStatus::Paused => "soundcore Q21i NC\nRFCOMM Duraklatıldı".to_string(),
-        ConnectionStatus::Disconnected => "soundcore Q21i NC\nBağlı Değil".to_string(),
+        ConnectionStatus::Connecting => "Q21i: Bağlanıyor...".to_string(),
+        ConnectionStatus::Paused => "Q21i: Duraklatıldı".to_string(),
+        ConnectionStatus::Disconnected => "Q21i: Bağlı Değil".to_string(),
+    };
+
+    let kb_line = match kb_state.status {
+        KeyboardConnectionStatus::Connected(mode) => {
+            if let Some(pct) = kb_state.battery_percent {
+                format!("AK820: {} • %{pct}", mode.display_name())
+            } else {
+                format!("AK820: {}", mode.display_name())
+            }
+        }
+        KeyboardConnectionStatus::Disconnected => "AK820: Bağlı Değil".to_string(),
+    };
+
+    if let Some(ref synced) = kb_state.last_clock_sync {
+        format!("{q21i_line}\n{kb_line}\nSaat: {synced}")
+    } else {
+        format!("{q21i_line}\n{kb_line}")
     }
 }
 
@@ -331,16 +432,72 @@ fn write_wide_slice(dest: &mut [u16], text: &str) {
     }
 }
 
+/// Draws a battery percentage badge with a colored bottom indicator bar onto the tray canvas.
+fn draw_battery_badge(
+    canvas: &Canvas,
+    fsize: f32,
+    pct: u8,
+    text_color: Argb,
+    bar_color: Argb,
+    taskbar_is_dark: bool,
+) {
+    let badge_bg = if taskbar_is_dark {
+        Argb::rgba(0x38, 0xFF, 0xFF, 0xFF)
+    } else {
+        Argb::rgba(0x18, 0x00, 0x00, 0x00)
+    };
+    canvas.fill_rounded_rect(
+        fsize * 0.04,
+        fsize * 0.04,
+        fsize * 0.92,
+        fsize * 0.92,
+        fsize * 0.22,
+        badge_bg,
+    );
+
+    let pct_label = format!("{pct}");
+    let font_px = if pct >= 100 {
+        fsize * 0.44
+    } else {
+        fsize * 0.56
+    };
+
+    canvas.draw_text(
+        &pct_label,
+        -fsize * 0.05,
+        fsize * 0.04,
+        fsize * 1.10,
+        fsize * 0.70,
+        font_px,
+        true,
+        text_color,
+        TextAlign::Center,
+        TextVAlign::Middle,
+    );
+
+    let bar_w = fsize * 0.72;
+    let bar_h = (fsize * 0.14).max(2.0);
+    canvas.fill_rounded_rect(
+        (fsize - bar_w) * 0.5,
+        fsize - bar_h - fsize * 0.10,
+        bar_w,
+        bar_h,
+        bar_h * 0.5,
+        bar_color,
+    );
+}
+
 /// Renders a crisp, DPI-aware dynamic `HICON` into an offscreen 32-bit ARGB DIB bitmap.
 ///
-/// Visual design:
-/// - Connected: Bold battery percentage readout (`100` / `80` / `20`) in clean taskbar-contrasting
-///   color, plus a vivid bottom mode indicator bar (Blue = ANC, Emerald = Transparency, Gray = Normal),
-///   or Amber/Green glow when charging, or Red when battery <= 20%.
-/// - Disconnected / Paused: Clean minimal headphone arc glyph (dimmed or paused bars).
+/// Smart priority visual design:
+/// - Priority 1 (Q21i Connected): Q21i battery % + ANC/Transparency/Normal indicator bar.
+/// - Priority 2 (Q21i Paused): Amber pause icon.
+/// - Priority 3 (Q21i Disconnected, AK820 Connected with known battery): AK820 battery % + violet bar.
+/// - Fallback (Disconnected/Connecting): Headphone arc glyph (+ violet active dot if AK820 is connected).
 fn render_dynamic_tray_icon(
     status: ConnectionStatus,
     state: &DeviceState,
+    kb_state: &KeyboardState,
     palette: &ThemePalette,
 ) -> HICON {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
@@ -376,14 +533,14 @@ fn render_dynamic_tray_icon(
         } else {
             Argb::rgba(0xAA, 0x55, 0x55, 0x55)
         };
+        let kb_violet = Argb::rgb(0xA7, 0x8B, 0xFA);
 
         match status {
             ConnectionStatus::Connected => {
                 let pct = state.battery_percent();
-                // Pick the bottom mode/status pill color.
                 let mode_bar_color = match state.sound_modes.ambient_mode {
-                    AmbientSoundMode::NoiseCanceling => Argb::rgb(0x38, 0xBD, 0xF8), // Vivid Sky Blue
-                    AmbientSoundMode::Transparency => Argb::rgb(0x34, 0xD3, 0x99),   // Vivid Emerald
+                    AmbientSoundMode::NoiseCanceling => Argb::rgb(0x38, 0xBD, 0xF8),
+                    AmbientSoundMode::Transparency => Argb::rgb(0x34, 0xD3, 0x99),
                     AmbientSoundMode::Normal => {
                         if palette.taskbar_is_dark {
                             Argb::rgb(0x9C, 0xA3, 0xAF)
@@ -392,8 +549,6 @@ fn render_dynamic_tray_icon(
                         }
                     }
                 };
-
-                // Battery text color shifts to red when <=20% or green when charging.
                 let text_color = if state.is_charging {
                     Argb::rgb(0x4A, 0xDE, 0x80)
                 } else if pct <= 20 {
@@ -401,53 +556,13 @@ fn render_dynamic_tray_icon(
                 } else {
                     fg
                 };
-
-                // Subtle dark/light pill backdrop for ultra-crisp legibility on any taskbar wallpaper.
-                let badge_bg = if palette.taskbar_is_dark {
-                    Argb::rgba(0x38, 0xFF, 0xFF, 0xFF)
-                } else {
-                    Argb::rgba(0x18, 0x00, 0x00, 0x00)
-                };
-                canvas.fill_rounded_rect(
-                    fsize * 0.04,
-                    fsize * 0.04,
-                    fsize * 0.92,
-                    fsize * 0.92,
-                    fsize * 0.22,
-                    badge_bg,
-                );
-
-                // Draw crisp battery percentage text in the upper 72% of the icon.
-                let pct_label = format!("{pct}");
-                let font_px = if pct >= 100 {
-                    fsize * 0.44
-                } else {
-                    fsize * 0.56
-                };
-
-                canvas.draw_text(
-                    &pct_label,
-                    -fsize * 0.05,
-                    fsize * 0.04,
-                    fsize * 1.10,
-                    fsize * 0.70,
-                    font_px,
-                    true,
+                draw_battery_badge(
+                    &canvas,
+                    fsize,
+                    pct,
                     text_color,
-                    TextAlign::Center,
-                    TextVAlign::Middle,
-                );
-
-                // Draw vivid bottom ANC/Transparency/Normal mode bar.
-                let bar_w = fsize * 0.72;
-                let bar_h = (fsize * 0.14).max(2.0);
-                canvas.fill_rounded_rect(
-                    (fsize - bar_w) * 0.5,
-                    fsize - bar_h - fsize * 0.10,
-                    bar_w,
-                    bar_h,
-                    bar_h * 0.5,
                     mode_bar_color,
+                    palette.taskbar_is_dark,
                 );
             }
             ConnectionStatus::Paused => {
@@ -481,40 +596,68 @@ fn render_dynamic_tray_icon(
                 );
             }
             ConnectionStatus::Connecting | ConnectionStatus::Disconnected => {
-                // Minimal headphone silhouette (arch + two earcups).
-                let stroke = (fsize * 0.11).max(1.6);
-                let c = if status == ConnectionStatus::Connecting {
-                    Argb::rgb(0x38, 0xBD, 0xF8)
+                let kb_connected =
+                    matches!(kb_state.status, KeyboardConnectionStatus::Connected(_));
+                if kb_connected && let Some(pct) = kb_state.battery_percent {
+                    let text_color = if pct <= 20 {
+                        Argb::rgb(0xF8, 0x71, 0x71)
+                    } else {
+                        fg
+                    };
+                    draw_battery_badge(
+                        &canvas,
+                        fsize,
+                        pct,
+                        text_color,
+                        kb_violet,
+                        palette.taskbar_is_dark,
+                    );
                 } else {
-                    muted
-                };
-                canvas.stroke_ellipse(
-                    fsize * 0.18,
-                    fsize * 0.16,
-                    fsize * 0.64,
-                    fsize * 0.64,
-                    c,
-                    stroke,
-                );
-                // Erase lower part of circle by drawing earcups cleanly.
-                let cup_w = fsize * 0.22;
-                let cup_h = fsize * 0.36;
-                canvas.fill_rounded_rect(
-                    fsize * 0.10,
-                    fsize * 0.50,
-                    cup_w,
-                    cup_h,
-                    cup_w * 0.45,
-                    c,
-                );
-                canvas.fill_rounded_rect(
-                    fsize * 0.68,
-                    fsize * 0.50,
-                    cup_w,
-                    cup_h,
-                    cup_w * 0.45,
-                    c,
-                );
+                    // Minimal headphone silhouette (arch + two earcups).
+                    let stroke = (fsize * 0.11).max(1.6);
+                    let c = if status == ConnectionStatus::Connecting {
+                        Argb::rgb(0x38, 0xBD, 0xF8)
+                    } else {
+                        muted
+                    };
+                    canvas.stroke_ellipse(
+                        fsize * 0.18,
+                        fsize * 0.16,
+                        fsize * 0.64,
+                        fsize * 0.64,
+                        c,
+                        stroke,
+                    );
+                    let cup_w = fsize * 0.22;
+                    let cup_h = fsize * 0.36;
+                    canvas.fill_rounded_rect(
+                        fsize * 0.10,
+                        fsize * 0.50,
+                        cup_w,
+                        cup_h,
+                        cup_w * 0.45,
+                        c,
+                    );
+                    canvas.fill_rounded_rect(
+                        fsize * 0.68,
+                        fsize * 0.50,
+                        cup_w,
+                        cup_h,
+                        cup_w * 0.45,
+                        c,
+                    );
+                    // Subtle violet dot at bottom-right indicating AK820 Pro keyboard is active.
+                    if kb_connected {
+                        let dot_d = (fsize * 0.26).max(4.0);
+                        canvas.fill_ellipse(
+                            fsize - dot_d - fsize * 0.04,
+                            fsize - dot_d - fsize * 0.04,
+                            dot_d,
+                            dot_d,
+                            kb_violet,
+                        );
+                    }
+                }
             }
         }
     }
