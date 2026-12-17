@@ -11,6 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW,
+    CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
@@ -20,6 +22,7 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData, HidD_SetFeature, HidP_GetCaps,
     PHIDP_PREPARSED_DATA,
 };
+use windows_sys::Win32::Devices::Properties::DEVPROPKEY;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HWND,
     INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0,
@@ -31,7 +34,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_sys::core::GUID;
@@ -56,13 +59,41 @@ const WIRED_CMD_DELAY: Duration = Duration::from_millis(35);
 /// Delay before reading wired battery feature report reply (50 ms).
 const WIRED_BATTERY_DELAY: Duration = Duration::from_millis(50);
 
+/// Windows PnP property key `DEVPKEY_Aep_IsConnected` (`{83DA6326-97A6-4088-9453-A1923F573B29} 15`).
+const DEVPKEY_AEP_IS_CONNECTED: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID {
+        data1: 0x83DA_6326,
+        data2: 0x97A6,
+        data3: 0x4088,
+        data4: [0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29],
+    },
+    pid: 15,
+};
+
+/// Windows PnP property key `DEVPKEY_Bluetooth_Battery` (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`).
+const DEVPKEY_BLUETOOTH_BATTERY: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID {
+        data1: 0x104E_A319,
+        data2: 0x6EE2,
+        data3: 0x4701,
+        data4: [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5],
+    },
+    pid: 2,
+};
+
+/// Error message displayed when the AK820 Pro is switched to Bluetooth LE (read-only) mode.
+pub const BLUETOOTH_READ_ONLY_MSG: &str =
+    "Bluetooth modunda: RGB ve saat için 2.4G veya USB-C seçin";
+
 /// Active connection status of the Ajazz AK820 Pro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboardConnectionStatus {
-    /// Neither the wired USB-C interface nor the 2.4 GHz receiver is present.
+    /// Neither wired USB-C, active Bluetooth LE, nor 2.4 GHz receiver is available.
     Disconnected,
-    /// Keyboard interface is present via USB-C cable or 2.4 GHz dongle.
+    /// Keyboard interface is active via USB-C cable or 2.4 GHz dongle.
     Connected(Ak820ConnectionMode),
+    /// Keyboard is actively connected via Bluetooth LE (battery readable; RGB/clock require 2.4G or USB-C).
+    BluetoothReadOnly,
 }
 
 /// Snapshot of the Ajazz AK820 Pro status exposed to the tray and flyout UI.
@@ -518,6 +549,8 @@ fn dongle_transact(
 
     for _attempt in 0..3 {
         unsafe {
+            ResetEvent(ev_write.raw());
+            ResetEvent(ev_read.raw());
             HidD_FlushQueue(handle);
         }
 
@@ -664,7 +697,8 @@ pub fn perform_apply_lighting(
             wired_send_feature(handle.raw(), &encode_wired_control(CMD_START, 0, 1, 0))?;
             wired_send_feature(handle.raw(), &encode_wired_control(CMD_LIGHTING, 0, 1, 0))?;
             wired_send_feature(handle.raw(), &wired_pkt)?;
-            wired_send_feature(handle.raw(), &encode_wired_control(CMD_SAVE, 0, 1, 0))?;
+            wired_send_feature(handle.raw(), &encode_wired_control(CMD_COMMIT, 0, 0, 0))?;
+            wired_send_feature(handle.raw(), &encode_wired_control(CMD_SAVE, 0, 0, 0))?;
         }
         Ak820ConnectionMode::Dongle => {
             let handle = open_hid_rw(&dev.path_wide, true)?;
@@ -781,6 +815,140 @@ pub fn perform_query_battery(dev: &DiscoveredHidDevice) -> Option<u8> {
     }
 }
 
+/// Resolved active connection route for the Ajazz AK820 Pro.
+#[derive(Debug, Clone)]
+pub enum ResolvedAk820 {
+    Hid(DiscoveredHidDevice),
+    BluetoothReadOnly(Option<u8>),
+    Disconnected,
+}
+
+/// Queries a single-byte PnP property on a located `dev_inst`.
+fn query_devnode_u8(dev_inst: u32, key: &DEVPROPKEY) -> Option<u8> {
+    let mut prop_type: u32 = 0;
+    let mut value: u8 = 0;
+    let mut val_size: u32 = std::mem::size_of::<u8>() as u32;
+    let rc = unsafe {
+        CM_Get_DevNode_PropertyW(
+            dev_inst,
+            key,
+            &mut prop_type,
+            &mut value,
+            &mut val_size,
+            0,
+        )
+    };
+    if rc == CR_SUCCESS && val_size == 1 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Detects whether an Ajazz AK820 Pro (`VID 0x0C45`, `PID 0xFEFE`) is actively connected over BLE.
+/// Returns `Some(battery_percent)` when connected over Bluetooth, or `None` otherwise.
+pub fn detect_ak820_bluetooth() -> Option<Option<u8>> {
+    let mut list_len: u32 = 0;
+    let rc = unsafe {
+        CM_Get_Device_ID_List_SizeW(
+            &mut list_len,
+            std::ptr::null(),
+            CM_GETIDLIST_FILTER_PRESENT,
+        )
+    };
+    if rc != CR_SUCCESS || list_len == 0 {
+        return None;
+    }
+
+    let mut buffer = vec![0u16; list_len as usize];
+    let rc = unsafe {
+        CM_Get_Device_ID_ListW(
+            std::ptr::null(),
+            buffer.as_mut_ptr(),
+            list_len,
+            CM_GETIDLIST_FILTER_PRESENT,
+        )
+    };
+    if rc != CR_SUCCESS {
+        return None;
+    }
+
+    let mut ids: Vec<String> = Vec::new();
+    let mut offset = 0usize;
+    while offset < buffer.len() && buffer[offset] != 0 {
+        let end = buffer[offset..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|p| offset + p)
+            .unwrap_or(buffer.len());
+        ids.push(String::from_utf16_lossy(&buffer[offset..end]));
+        offset = end + 1;
+    }
+
+    // Extract BLE MAC address(es) from present BTHLEDEVICE GATT nodes matching AK820 VID_0C45 PID_FEFE.
+    let mut ble_macs: Vec<String> = Vec::new();
+    for id in &ids {
+        let upper = id.to_ascii_uppercase();
+        if upper.starts_with("BTHLEDEVICE\\") && upper.contains("VID&010C45_PID&FEFE") {
+            let prefix = upper.split('\\').nth(1).unwrap_or("");
+            if let Some(mac) = prefix.rsplit('_').next()
+                && mac.len() == 12
+                && mac.bytes().all(|b| b.is_ascii_hexdigit())
+                && !ble_macs.iter().any(|m| m == mac)
+            {
+                ble_macs.push(mac.to_string());
+            }
+        }
+    }
+
+    if ble_macs.is_empty() {
+        return None;
+    }
+
+    // Check matching `BTHLE\DEV_<MAC>\...` devnode for active BLE connection & battery level.
+    for mac in ble_macs {
+        let dev_prefix = format!("BTHLE\\DEV_{mac}\\");
+        for id in &ids {
+            let upper = id.to_ascii_uppercase();
+            if upper.starts_with(&dev_prefix) {
+                let mut dev_z: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut dev_inst: u32 = 0;
+                if unsafe {
+                    CM_Locate_DevNodeW(&mut dev_inst, dev_z.as_mut_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+                } == CR_SUCCESS
+                {
+                    let is_connected = query_devnode_u8(dev_inst, &DEVPKEY_AEP_IS_CONNECTED)
+                        .is_some_and(|v| v != 0);
+                    if is_connected {
+                        let battery = query_devnode_u8(dev_inst, &DEVPKEY_BLUETOOTH_BATTERY)
+                            .filter(|&pct| pct <= 100);
+                        return Some(battery);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves the active AK820 Pro transport: Wired USB-C > Active BLE (read-only) > 2.4 GHz Dongle > Disconnected.
+pub fn resolve_ak820_connection() -> ResolvedAk820 {
+    let hid = discover_ak820_device();
+    if let Some(ref dev) = hid
+        && dev.mode == Ak820ConnectionMode::Wired
+    {
+        return ResolvedAk820::Hid(dev.clone());
+    }
+    if let Some(ble_battery) = detect_ak820_bluetooth() {
+        return ResolvedAk820::BluetoothReadOnly(ble_battery);
+    }
+    if let Some(dev) = hid {
+        return ResolvedAk820::Hid(dev);
+    }
+    ResolvedAk820::Disconnected
+}
+
 /// Pushes an updated `KeyboardState` to the UI thread via `WM_APP_KB_EVENT`.
 fn emit_state(
     notify_hwnd: HWND,
@@ -801,6 +969,29 @@ fn pop_command(command_queue: &Arc<Mutex<VecDeque<KeyboardCommand>>>) -> Option<
     command_queue.lock().ok().and_then(|mut q| q.pop_front())
 }
 
+/// Applies the current non-HID (Bluetooth read-only or Disconnected) status to `state`.
+fn apply_non_hid_status(state: &mut KeyboardState, resolved: ResolvedAk820, err_on_disconnected: bool) {
+    match resolved {
+        ResolvedAk820::BluetoothReadOnly(ble_battery) => {
+            state.status = KeyboardConnectionStatus::BluetoothReadOnly;
+            state.firmware = "BT 5.1".to_string();
+            state.battery_percent = ble_battery;
+            state.last_error = Some(BLUETOOTH_READ_ONLY_MSG.to_string());
+        }
+        ResolvedAk820::Disconnected => {
+            state.status = KeyboardConnectionStatus::Disconnected;
+            state.firmware.clear();
+            state.battery_percent = None;
+            state.last_error = if err_on_disconnected {
+                Some("AK820 Pro bağlı değil".to_string())
+            } else {
+                None
+            };
+        }
+        ResolvedAk820::Hid(_) => {}
+    }
+}
+
 /// Background HID worker loop: sleeps with 0% CPU until woken by `wake_event`.
 fn run_worker_loop(
     notify_hwnd: HWND,
@@ -816,8 +1007,8 @@ fn run_worker_loop(
                 KeyboardCommand::Shutdown => return,
                 KeyboardCommand::DetectAndSync { sync_clock } => {
                     let prev = state.clone();
-                    match discover_ak820_device() {
-                        Some(dev) => {
+                    match resolve_ak820_connection() {
+                        ResolvedAk820::Hid(dev) => {
                             state.status = KeyboardConnectionStatus::Connected(dev.mode);
                             state.firmware = dev.firmware.clone();
                             state.battery_percent = perform_query_battery(&dev);
@@ -835,80 +1026,68 @@ fn run_worker_loop(
                                 state.last_error = None;
                             }
                         }
-                        None => {
-                            state.status = KeyboardConnectionStatus::Disconnected;
-                            state.firmware.clear();
-                            state.battery_percent = None;
-                            state.last_error = None;
-                        }
+                        other => apply_non_hid_status(&mut state, other, false),
                     }
                     if state != prev {
                         emit_state(notify_hwnd, &event_queue, &state);
                     }
                 }
                 KeyboardCommand::SyncClockNow => {
-                    if let Some(dev) = discover_ak820_device() {
-                        state.status = KeyboardConnectionStatus::Connected(dev.mode);
-                        state.firmware = dev.firmware.clone();
-                        match perform_sync_clock(&dev) {
-                            Ok(stamp) => {
-                                state.last_clock_sync = Some(stamp);
-                                state.last_error = None;
-                            }
-                            Err(err) => {
-                                state.last_error = Some(err);
+                    match resolve_ak820_connection() {
+                        ResolvedAk820::Hid(dev) => {
+                            state.status = KeyboardConnectionStatus::Connected(dev.mode);
+                            state.firmware = dev.firmware.clone();
+                            match perform_sync_clock(&dev) {
+                                Ok(stamp) => {
+                                    state.last_clock_sync = Some(stamp);
+                                    state.last_error = None;
+                                }
+                                Err(err) => {
+                                    state.last_error = Some(err);
+                                }
                             }
                         }
-                    } else {
-                        state.status = KeyboardConnectionStatus::Disconnected;
-                        state.firmware.clear();
-                        state.battery_percent = None;
-                        state.last_error = Some("AK820 Pro bağlı değil".to_string());
+                        other => apply_non_hid_status(&mut state, other, true),
                     }
                     emit_state(notify_hwnd, &event_queue, &state);
                 }
                 KeyboardCommand::ApplyLighting(cfg) => {
-                    if let Some(dev) = discover_ak820_device() {
-                        state.status = KeyboardConnectionStatus::Connected(dev.mode);
-                        state.firmware = dev.firmware.clone();
-                        match perform_apply_lighting(&dev, &cfg) {
-                            Ok(()) => state.last_error = None,
-                            Err(err) => state.last_error = Some(err),
+                    match resolve_ak820_connection() {
+                        ResolvedAk820::Hid(dev) => {
+                            state.status = KeyboardConnectionStatus::Connected(dev.mode);
+                            state.firmware = dev.firmware.clone();
+                            match perform_apply_lighting(&dev, &cfg) {
+                                Ok(()) => state.last_error = None,
+                                Err(err) => state.last_error = Some(err),
+                            }
                         }
-                    } else {
-                        state.status = KeyboardConnectionStatus::Disconnected;
-                        state.firmware.clear();
-                        state.battery_percent = None;
-                        state.last_error = Some("AK820 Pro bağlı değil".to_string());
+                        other => apply_non_hid_status(&mut state, other, true),
                     }
                     emit_state(notify_hwnd, &event_queue, &state);
                 }
                 KeyboardCommand::ApplySettings(settings) => {
-                    if let Some(dev) = discover_ak820_device() {
-                        state.status = KeyboardConnectionStatus::Connected(dev.mode);
-                        state.firmware = dev.firmware.clone();
-                        match perform_apply_settings(&dev, &settings) {
-                            Ok(()) => state.last_error = None,
-                            Err(err) => state.last_error = Some(err),
+                    match resolve_ak820_connection() {
+                        ResolvedAk820::Hid(dev) => {
+                            state.status = KeyboardConnectionStatus::Connected(dev.mode);
+                            state.firmware = dev.firmware.clone();
+                            match perform_apply_settings(&dev, &settings) {
+                                Ok(()) => state.last_error = None,
+                                Err(err) => state.last_error = Some(err),
+                            }
                         }
-                    } else {
-                        state.status = KeyboardConnectionStatus::Disconnected;
-                        state.firmware.clear();
-                        state.battery_percent = None;
-                        state.last_error = Some("AK820 Pro bağlı değil".to_string());
+                        other => apply_non_hid_status(&mut state, other, true),
                     }
                     emit_state(notify_hwnd, &event_queue, &state);
                 }
                 KeyboardCommand::QueryBattery => {
                     let prev = state.clone();
-                    if let Some(dev) = discover_ak820_device() {
-                        state.status = KeyboardConnectionStatus::Connected(dev.mode);
-                        state.firmware = dev.firmware.clone();
-                        state.battery_percent = perform_query_battery(&dev);
-                    } else {
-                        state.status = KeyboardConnectionStatus::Disconnected;
-                        state.firmware.clear();
-                        state.battery_percent = None;
+                    match resolve_ak820_connection() {
+                        ResolvedAk820::Hid(dev) => {
+                            state.status = KeyboardConnectionStatus::Connected(dev.mode);
+                            state.firmware = dev.firmware.clone();
+                            state.battery_percent = perform_query_battery(&dev);
+                        }
+                        other => apply_non_hid_status(&mut state, other, false),
                     }
                     if state != prev {
                         emit_state(notify_hwnd, &event_queue, &state);
@@ -939,5 +1118,14 @@ mod tests {
         println!("Battery reading: {:?}", battery);
         let synced = perform_sync_clock(&dev).expect("Clock sync failed");
         println!("Clock synced successfully at {synced}");
+    }
+
+    /// Live hardware diagnostic test verifying Wired / BluetoothReadOnly / Dongle resolution.
+    /// Run manually with: `cargo test test_live_ak820_detect_status -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn test_live_ak820_detect_status() {
+        let resolved = resolve_ak820_connection();
+        println!("Resolved AK820 status: {:?}", resolved);
     }
 }

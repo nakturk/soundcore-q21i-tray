@@ -278,6 +278,13 @@ impl TrayIcon {
                         format!("Ajazz AK820 Pro • {}", mode.display_name())
                     }
                 }
+                KeyboardConnectionStatus::BluetoothReadOnly => {
+                    if let Some(pct) = kb_state.battery_percent {
+                        format!("Ajazz AK820 Pro • Bluetooth • %{pct}")
+                    } else {
+                        "Ajazz AK820 Pro • Bluetooth".to_string()
+                    }
+                }
                 KeyboardConnectionStatus::Disconnected => "Ajazz AK820 Pro • Bağlı Değil".to_string(),
             };
             append_menu_item(menu, 0, &kb_header, MF_STRING | MF_GRAYED);
@@ -411,6 +418,13 @@ fn build_tooltip(status: ConnectionStatus, state: &DeviceState, kb_state: &Keybo
                 format!("AK820: {} • %{pct}", mode.display_name())
             } else {
                 format!("AK820: {}", mode.display_name())
+            }
+        }
+        KeyboardConnectionStatus::BluetoothReadOnly => {
+            if let Some(pct) = kb_state.battery_percent {
+                format!("AK820: BT • %{pct}")
+            } else {
+                "AK820: Bluetooth".to_string()
             }
         }
         KeyboardConnectionStatus::Disconnected => "AK820: Bağlı Değil".to_string(),
@@ -596,9 +610,8 @@ fn render_dynamic_tray_icon(
                 );
             }
             ConnectionStatus::Connecting | ConnectionStatus::Disconnected => {
-                let kb_connected =
-                    matches!(kb_state.status, KeyboardConnectionStatus::Connected(_));
-                if kb_connected && let Some(pct) = kb_state.battery_percent {
+                let kb_active = kb_state.status != KeyboardConnectionStatus::Disconnected;
+                if kb_active && let Some(pct) = kb_state.battery_percent {
                     let text_color = if pct <= 20 {
                         Argb::rgb(0xF8, 0x71, 0x71)
                     } else {
@@ -647,7 +660,7 @@ fn render_dynamic_tray_icon(
                         c,
                     );
                     // Subtle violet dot at bottom-right indicating AK820 Pro keyboard is active.
-                    if kb_connected {
+                    if kb_active {
                         let dot_d = (fsize * 0.26).max(4.0);
                         canvas.fill_ellipse(
                             fsize - dot_d - fsize * 0.04,

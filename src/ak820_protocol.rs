@@ -314,22 +314,34 @@ pub fn encode_wired_control(cmd: u8, b2: u8, b8: u8, b9: u8) -> [u8; WIRED_PACKE
     pkt
 }
 
+/// Maps UI direction (`0` = Left `←`, `1` = Down `↓`, `2` = Up `↑`, `3` = Right `→`)
+/// onto the AK820 Pro firmware's 2-state per-axis direction byte (`0` = Right/Down, `1` = Left/Up).
+pub fn encode_lighting_direction(mode: Ak820LightingMode, ui_dir: u8) -> u8 {
+    match mode {
+        Ak820LightingMode::Rolling
+        | Ak820LightingMode::Rotating
+        | Ak820LightingMode::Flowing
+        | Ak820LightingMode::Tilt => u8::from(ui_dir == 0),
+        Ak820LightingMode::Scrolling => u8::from(ui_dir == 2),
+        _ => 0,
+    }
+}
+
 /// Encodes a 64-byte wired RGB lighting configuration payload (`CMD_LIGHTING`).
 pub fn encode_wired_lighting(cfg: &Ak820LightingConfig) -> [u8; WIRED_PACKET_SIZE] {
     let mut pkt = [0u8; WIRED_PACKET_SIZE];
     // Official driver sends true `0x01` for Static without remapping to Breath.
     pkt[0] = cfg.mode as u8;
-    pkt[1] = cfg.color.r;
-    pkt[2] = cfg.color.g;
-    pkt[3] = cfg.color.b;
-    pkt[8] = if cfg.rainbow && cfg.mode != Ak820LightingMode::Static {
-        1
-    } else {
-        0
-    };
-    pkt[9] = cfg.brightness.min(5);
-    pkt[10] = cfg.speed.min(5);
-    pkt[11] = cfg.direction.min(3);
+    if cfg.mode != Ak820LightingMode::Off {
+        let is_static = cfg.mode == Ak820LightingMode::Static;
+        pkt[1] = cfg.color.r;
+        pkt[2] = cfg.color.g;
+        pkt[3] = cfg.color.b;
+        pkt[8] = if cfg.rainbow && !is_static { 1 } else { 0 };
+        pkt[9] = cfg.brightness.min(5);
+        pkt[10] = if is_static { 0 } else { cfg.speed.min(5) };
+        pkt[11] = encode_lighting_direction(cfg.mode, cfg.direction);
+    }
     pkt[14] = 0xAA;
     pkt[15] = 0x55;
     pkt
@@ -456,23 +468,45 @@ mod tests {
     }
 
     #[test]
-    fn wired_lighting_static_uses_true_mode_and_disables_rainbow() {
+    fn wired_lighting_static_uses_true_mode_and_forces_zero_speed_and_rainbow() {
         let cfg = Ak820LightingConfig {
             mode: Ak820LightingMode::Static,
             color: Ak820Rgb::new(0x12, 0x34, 0x56),
             rainbow: true,
             brightness: 4,
             speed: 2,
-            direction: 3,
+            direction: 0,
         };
         let pkt = encode_wired_lighting(&cfg);
         assert_eq!(pkt[0], 0x01);
         assert_eq!(&pkt[1..4], &[0x12, 0x34, 0x56]);
         assert_eq!(pkt[8], 0);
         assert_eq!(pkt[9], 4);
-        assert_eq!(pkt[10], 2);
-        assert_eq!(pkt[11], 3);
+        assert_eq!(pkt[10], 0);
+        assert_eq!(pkt[11], 0);
         assert_eq!(&pkt[14..16], &[0xAA, 0x55]);
+    }
+
+    #[test]
+    fn wired_lighting_off_leaves_parameters_zero_and_direction_maps_per_axis() {
+        let off_cfg = Ak820LightingConfig {
+            mode: Ak820LightingMode::Off,
+            color: Ak820Rgb::new(0xFF, 0x00, 0x80),
+            rainbow: true,
+            brightness: 5,
+            speed: 4,
+            direction: 2,
+        };
+        let off_pkt = encode_wired_lighting(&off_cfg);
+        assert_eq!(off_pkt[0], 0x00);
+        assert!(off_pkt[1..14].iter().all(|&b| b == 0));
+        assert_eq!(&off_pkt[14..16], &[0xAA, 0x55]);
+
+        assert_eq!(encode_lighting_direction(Ak820LightingMode::Rolling, 0), 1);
+        assert_eq!(encode_lighting_direction(Ak820LightingMode::Rolling, 3), 0);
+        assert_eq!(encode_lighting_direction(Ak820LightingMode::Scrolling, 2), 1);
+        assert_eq!(encode_lighting_direction(Ak820LightingMode::Scrolling, 1), 0);
+        assert_eq!(encode_lighting_direction(Ak820LightingMode::Breath, 0), 0);
     }
 
     #[test]

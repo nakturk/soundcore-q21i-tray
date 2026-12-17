@@ -286,7 +286,7 @@ impl FlyoutWindow {
         let draft_eq_bands = state.eq_bands_tenths_db;
         let initial_device = if status == ConnectionStatus::Connected {
             ActiveDevice::Headphones
-        } else if matches!(kb_state.status, KeyboardConnectionStatus::Connected(_)) {
+        } else if kb_state.status != KeyboardConnectionStatus::Disconnected {
             ActiveDevice::Keyboard
         } else {
             ActiveDevice::Headphones
@@ -1090,6 +1090,7 @@ impl FlyoutInner {
         };
         let kb_dot = match self.kb_state.status {
             KeyboardConnectionStatus::Connected(_) => p.success_color,
+            KeyboardConnectionStatus::BluetoothReadOnly => p.warning_color,
             KeyboardConnectionStatus::Disconnected => p.text_disabled,
         };
 
@@ -2262,6 +2263,9 @@ impl FlyoutInner {
                 p.success_color,
                 format!("Bağlı • {} (v{})", mode.display_name(), self.kb_state.firmware),
             ),
+            KeyboardConnectionStatus::BluetoothReadOnly => {
+                (p.warning_color, "Bluetooth • Salt okunur".to_string())
+            }
             KeyboardConnectionStatus::Disconnected => {
                 (p.text_disabled, "Bağlı Değil (USB-C / 2.4 GHz)".to_string())
             }
@@ -2306,47 +2310,7 @@ impl FlyoutInner {
         match self.kb_state.status {
             KeyboardConnectionStatus::Connected(mode) => {
                 if let Some(pct) = self.kb_state.battery_percent {
-                    let bat_color = if pct <= 20 {
-                        p.danger_color
-                    } else if pct <= 40 {
-                        p.warning_color
-                    } else {
-                        p.success_color
-                    };
-                    let bx = cap_x + 12.0;
-                    let by = cap_y + 13.0;
-                    let bw = 24.0;
-                    let bh = 14.0;
-                    c.stroke_rounded_rect(bx * s, by * s, bw * s, bh * s, 3.0 * s, bat_color, 1.5 * s);
-                    c.fill_rounded_rect(
-                        (bx + bw + 1.5) * s,
-                        (by + 4.0) * s,
-                        2.5 * s,
-                        6.0 * s,
-                        1.0 * s,
-                        bat_color,
-                    );
-                    let fill_w = ((bw - 5.0) * (pct as f32 / 100.0)).max(2.0);
-                    c.fill_rounded_rect(
-                        (bx + 2.5) * s,
-                        (by + 2.5) * s,
-                        fill_w * s,
-                        (bh - 5.0) * s,
-                        1.5 * s,
-                        bat_color,
-                    );
-                    c.draw_text(
-                        &format!("%{pct}"),
-                        (cap_x + 42.0) * s,
-                        cap_y * s,
-                        56.0 * s,
-                        cap_h * s,
-                        14.0 * s,
-                        true,
-                        p.text_primary,
-                        TextAlign::Center,
-                        TextVAlign::Middle,
-                    );
+                    draw_kb_battery_value(c, s, &p, cap_x, cap_y, cap_h, pct);
                 } else {
                     c.draw_text(
                         mode.display_name(),
@@ -2357,6 +2321,24 @@ impl FlyoutInner {
                         13.0 * s,
                         true,
                         p.accent,
+                        TextAlign::Center,
+                        TextVAlign::Middle,
+                    );
+                }
+            }
+            KeyboardConnectionStatus::BluetoothReadOnly => {
+                if let Some(pct) = self.kb_state.battery_percent {
+                    draw_kb_battery_value(c, s, &p, cap_x, cap_y, cap_h, pct);
+                } else {
+                    c.draw_text(
+                        "BT 5.1",
+                        cap_x * s,
+                        cap_y * s,
+                        cap_w * s,
+                        cap_h * s,
+                        13.0 * s,
+                        true,
+                        p.warning_color,
                         TextAlign::Center,
                         TextVAlign::Middle,
                     );
@@ -2829,8 +2811,14 @@ impl FlyoutInner {
             kb_connected,
         );
 
-        // Bottom hint / error bar (y: 490..506).
-        let (foot_txt, foot_col) = if let Some(ref err) = self.kb_state.last_error {
+        // Bottom hint / status / error bar (y: 490..506).
+        let (foot_txt, foot_col) = if self.kb_state.status == KeyboardConnectionStatus::BluetoothReadOnly
+        {
+            (
+                "Bluetooth modunda — RGB ve saat için 2.4G / USB-C seçin",
+                p.warning_color,
+            )
+        } else if let Some(ref err) = self.kb_state.last_error {
             (err.as_str(), p.danger_color)
         } else {
             ("USB-C ve 2.4 GHz alıcı desteklenir", p.text_disabled)
@@ -3208,6 +3196,59 @@ impl FlyoutInner {
             draw_toggle_switch(c, sw_rect, is_on, true, &p, s);
         }
     }
+}
+
+/// Draws the AK820 Pro battery icon and percentage text inside the header status capsule.
+fn draw_kb_battery_value(
+    c: &Canvas,
+    s: f32,
+    p: &ThemePalette,
+    cap_x: f32,
+    cap_y: f32,
+    cap_h: f32,
+    pct: u8,
+) {
+    let bat_color = if pct <= 20 {
+        p.danger_color
+    } else if pct <= 40 {
+        p.warning_color
+    } else {
+        p.success_color
+    };
+    let bx = cap_x + 12.0;
+    let by = cap_y + 13.0;
+    let bw = 24.0;
+    let bh = 14.0;
+    c.stroke_rounded_rect(bx * s, by * s, bw * s, bh * s, 3.0 * s, bat_color, 1.5 * s);
+    c.fill_rounded_rect(
+        (bx + bw + 1.5) * s,
+        (by + 4.0) * s,
+        2.5 * s,
+        6.0 * s,
+        1.0 * s,
+        bat_color,
+    );
+    let fill_w = ((bw - 5.0) * (pct as f32 / 100.0)).max(2.0);
+    c.fill_rounded_rect(
+        (bx + 2.5) * s,
+        (by + 2.5) * s,
+        fill_w * s,
+        (bh - 5.0) * s,
+        1.5 * s,
+        bat_color,
+    );
+    c.draw_text(
+        &format!("%{pct}"),
+        (cap_x + 42.0) * s,
+        cap_y * s,
+        56.0 * s,
+        cap_h * s,
+        14.0 * s,
+        true,
+        p.text_primary,
+        TextAlign::Center,
+        TextVAlign::Middle,
+    );
 }
 
 /// Draws a Windows 11 Fluent pill toggle switch.
